@@ -2,12 +2,21 @@
 # Runs inside the image build; expects IMAGE_REPO and /tmp/signing.pub.
 set -euxo pipefail
 
+find /var/lib -type d | sort > /tmp/var-before
+
 dnf -y install \
     jq \
     fish \
     moby-engine docker-cli docker-buildx docker-compose \
     libvirt virt-install virt-manager virt-viewer \
     qemu-kvm swtpm edk2-ovmf
+
+# /var is only populated on a fresh install, so systems that `bootc switch` here
+# need tmpfiles.d to create the new packages' directories.
+find /var/lib -type d | sort | comm -13 /tmp/var-before - \
+    | grep -Ev '^/var/lib/(dnf|rpm-state)(/|$)' \
+    | xargs -r stat -c 'd %n %a %U %G - -' \
+    > /usr/lib/tmpfiles.d/zirconium-virt.conf
 
 systemctl enable \
     docker.service \
@@ -40,4 +49,5 @@ mkdir -p /usr/share/containers/registries.d
 printf 'docker:\n  %s:\n    use-sigstore-attachments: true\n' "$IMAGE_REPO" \
     > "/usr/share/containers/registries.d/${name}.yaml"
 
-rm -rf /tmp/signing.pub /tmp/build.sh /tmp/policy.json /var/lib/dnf
+rm -rf /tmp/signing.pub /tmp/build.sh /tmp/policy.json /tmp/var-before \
+    /var/lib/dnf /run/dnf /run/gluster /run/selinux-policy
