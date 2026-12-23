@@ -1,0 +1,166 @@
+name: build
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  push:
+    branches: [main]
+    paths:
+      - Containerfile
+      - .containerignore
+      - signing.pub
+      - verify/**
+      - .github/workflows/build.yml
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if the base image is unchanged
+        type: boolean
+        default: true
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  BASE_REPO: ghcr.io/zirconium-dev/zirconium
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve base image and decide whether to build
+        id: base
+        env:
+          FORCE: ${{ github.event_name == 'push' || inputs.force == true }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+          skopeo inspect --raw "docker://$BASE_REPO:latest" > base.json
+          digest="sha256:$(sha256sum base.json | cut -d' ' -f1)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "version=$(jq -r '.annotations["org.opencontainers.image.version"] // ""' base.json)" >> "$GITHUB_OUTPUT"
+          echo "revision=$(jq -r '.annotations["org.opencontainers.image.revision"] // ""' base.json)" >> "$GITHUB_OUTPUT"
+
+          echo "$GH_TOKEN" | skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          built="$(skopeo inspect --no-tags "docker://$image:latest" \
+            | jq -r '.Labels["org.opencontainers.image.base.digest"] // ""')" || built=""
+
+          if [[ "$FORCE" != true && "$built" == "$digest" ]]; then
+            echo "Base unchanged ($digest), skipping." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Free disk space
+        if: steps.base.outputs.build == 'true'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      # Every upstream tag that currently points at the digest we build from.
+      - name: Collect base tags
+        if: steps.base.outputs.build == 'true'
+        env:
+          DIGEST: ${{ steps.base.outputs.digest }}
+          VERSION: ${{ steps.base.outputs.version }}
+          REVISION: ${{ steps.base.outputs.revision }}
+        run: |
+          set -euo pipefail
+          date="${VERSION##*.}"
+          [[ "$date" =~ ^[0-9]{8}$ && -n "$REVISION" ]] || { echo "::error::unexpected base version '$VERSION'"; exit 1; }
+
+          skopeo list-tags "docker://$BASE_REPO" | jq -r '.Tags[]' \
+            | grep -E '^(latest|[0-9]{2})([.-]|$)|^[0-9]{8}($|-)' \
+            | grep -E "^(latest|[0-9]{2})\$|$date|$REVISION" > candidates
+
+          : > tags
+          while read -r tag; do
+            found="sha256:$(skopeo inspect --raw "docker://$BASE_REPO:$tag" | sha256sum | cut -d' ' -f1)"
+            [[ "$found" != "$DIGEST" ]] || echo "$tag" >> tags
+          done < candidates
+          grep -qx latest tags
+          cat tags
+
+      - name: Verify and pull base image
+        if: steps.base.outputs.build == 'true'
+        env:
+          DIGEST: ${{ steps.base.outputs.digest }}
+        run: |
+          set -euo pipefail
+          sed "s|@KEY@|$PWD/verify/zirconium.pub|" verify/policy.json.in > "$RUNNER_TEMP/policy.json"
+          sudo skopeo --policy "$RUNNER_TEMP/policy.json" --registries.d "$PWD/verify/registries.d" \
+            copy "docker://$BASE_REPO@$DIGEST" containers-storage:localhost/base:verified
+
+      - name: Build
+        if: steps.base.outputs.build == 'true'
+        env:
+          IMAGE: ${{ steps.base.outputs.image }}
+          DIGEST: ${{ steps.base.outputs.digest }}
+          VERSION: ${{ steps.base.outputs.version }}
+        run: |
+          sudo podman build --pull=never \
+            --build-arg BASE_IMAGE=localhost/base:verified \
+            --build-arg IMAGE_REPO="$IMAGE" \
+            --label org.opencontainers.image.base.name="$BASE_REPO:latest" \
+            --label org.opencontainers.image.base.digest="$DIGEST" \
+            --label org.opencontainers.image.version="$VERSION" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --tag localhost/out:latest .
+
+      - uses: sigstore/cosign-installer@v4.1.4
+        if: steps.base.outputs.build == 'true'
+
+      - name: Push, sign, verify and tag
+        if: steps.base.outputs.build == 'true'
+        env:
+          IMAGE: ${{ steps.base.outputs.image }}
+          SIGNING_SECRET: ${{ secrets.SIGNING_SECRET }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ -n "$SIGNING_SECRET" ]] || { echo "::error::SIGNING_SECRET is not set"; exit 1; }
+
+          echo "$GH_TOKEN" | sudo skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          echo "$GH_TOKEN" | cosign login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+          (umask 077; printf '%s\n' "$SIGNING_SECRET" > "$RUNNER_TEMP/signing.key")
+          trap 'rm -f "$RUNNER_TEMP/signing.key"' EXIT
+          echo > "$RUNNER_TEMP/passphrase"   # the key has an empty passphrase
+
+          mkdir -p "$RUNNER_TEMP/registries.d"
+          printf 'docker:\n  %s:\n    use-sigstore-attachments: true\n' "$IMAGE" \
+            > "$RUNNER_TEMP/registries.d/out.yaml"
+
+          # Push and sign under an immutable-looking tag first, so that "latest"
+          # never points at an unsigned image.
+          first="$(grep -E '^latest\.[0-9]{8}-' tags | head -n1 || true)"
+          first="${first:-latest}"
+          sudo skopeo --registries.d "$RUNNER_TEMP/registries.d" copy \
+            --sign-by-sigstore-private-key "$RUNNER_TEMP/signing.key" \
+            --sign-passphrase-file "$RUNNER_TEMP/passphrase" \
+            --dest-compress-format zstd \
+            --digestfile "$RUNNER_TEMP/digest" \
+            containers-storage:localhost/out:latest "docker://$IMAGE:$first"
+          digest="$(cat "$RUNNER_TEMP/digest")"
+
+          cosign verify --key signing.pub --insecure-ignore-tlog=true "$IMAGE@$digest" > /dev/null
+
+          # "latest" goes last: the skip check reads it.
+          for tag in $(grep -vxF -e "$first" -e latest tags) latest; do
+            sudo skopeo copy --preserve-digests "docker://$IMAGE@$digest" "docker://$IMAGE:$tag"
+          done
+
+          {
+            echo "Published \`$IMAGE@$digest\` as:"
+            sed 's/^/- /' tags
+          } >> "$GITHUB_STEP_SUMMARY"

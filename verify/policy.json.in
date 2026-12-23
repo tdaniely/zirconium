@@ -1,0 +1,14 @@
+{
+  "default": [{ "type": "reject" }],
+  "transports": {
+    "docker": {
+      "ghcr.io/zirconium-dev/zirconium": [
+        {
+          "type": "sigstoreSigned",
+          "keyPath": "@KEY@",
+          "signedIdentity": { "type": "matchRepository" }
+        }
+      ]
+    }
+  }
+}
