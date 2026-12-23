@@ -2,6 +2,7 @@
 # Runs inside the image build; expects IMAGE_REPO and /tmp/signing.pub.
 set -euxo pipefail
 
+mkdir -p /var/lib
 find /var/lib -type d | sort > /tmp/var-before
 
 dnf -y install \
