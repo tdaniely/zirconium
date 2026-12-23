@@ -8,6 +8,7 @@ on:
     paths:
       - Containerfile
       - .containerignore
+      - build.sh
       - signing.pub
       - verify/**
       - .github/workflows/build.yml
