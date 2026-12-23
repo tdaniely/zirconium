@@ -38,6 +38,16 @@ sudo usermod -s /usr/bin/fish "$USER"     # optional: fish as login shell
 
 Membership of the `docker` group is equivalent to root access.
 
+### Newer fish
+
+The image ships Fedora's fish as a stable base. If you need the latest release
+(tools such as `fisher` and `tide` follow it closely), install it in userspace,
+for example with [Homebrew](https://brew.sh): `brew install fish`.
+
+Keep `/usr/bin/fish` or bash as your login shell and have your terminal start the
+newer fish. If the userspace install breaks, you can still log in and use the
+system one.
+
 ## Builds
 
 [The workflow](.github/workflows/build.yml) runs daily and builds only when the
